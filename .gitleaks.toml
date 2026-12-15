@@ -1,0 +1,21 @@
+title = "CLOUDPULSE Gitleaks Configuration"
+
+[allowlist]
+description = "Allowlist non-production CI/test/example fixtures and generated build caches"
+paths = [
+  '''^frontend/\.next/''',
+  '''^node_modules/''',
+  '''^frontend/node_modules/''',
+  '''^e2e/node_modules/''',
+  '''^\.env\.example$''',
+  '''^\.env\.production\.example$''',
+  '''^backend/tests/''',
+  '''^backend/app/core/config\.py$''',
+  '''^infrastructure/postgres/init-roles\.sql$''',
+  '''^docker-compose\.yml$''',
+]
+regexes = [
+  '''ci-test-jwt-secret-must-be-at-least-32-chars''',
+  '''dev_app_change_me''',
+  '''dev_owner_change_me''',
+]
