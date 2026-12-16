@@ -26,15 +26,7 @@
         },
         "app/worker/vercel_subscriber.py": {
           "maxDuration": 300,
-          "excludeFiles": "{tests/**,.pytest_cache/**,.mypy_cache/**,.ruff_cache/**,Dockerfile,entrypoint.sh,.env,.env.*,*.md}",
-          "triggers": [
-            {
-              "type": "queue/v2beta",
-              "topic": "billing-imports",
-              "maxDeliveries": 3,
-              "retryAfterSeconds": 30
-            }
-          ]
+          "excludeFiles": "{tests/**,.pytest_cache/**,.mypy_cache/**,.ruff_cache/**,Dockerfile,entrypoint.sh,.env,.env.*,*.md}"
         }
       }
     }
