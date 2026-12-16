@@ -3,11 +3,19 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import set_tenant_context
-from app.core.exceptions import ConflictError, ForbiddenError, UnauthorizedError
+from app.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    ServiceUnavailableError,
+    UnauthorizedError,
+)
+from app.core.logging import get_logger
+from app.core.redis import classify_redis_error
 from app.core.security import (
     create_access_token,
     generate_refresh_token,
@@ -29,6 +37,7 @@ from app.modules.auth.schemas import (
 from app.modules.organizations import repository as org_repository
 
 REVOKED_JTI_PREFIX = "cp:v1:revoked_jti:"
+logger = get_logger("cloudpulse.auth_service")
 
 
 def _slugify(name: str) -> str:
@@ -239,9 +248,6 @@ async def logout(
     ip_address: str | None = None,
     user_agent: str | None = None,
 ) -> None:
-    remaining_ttl = max(1, access_exp - int(datetime.now(UTC).timestamp()))
-    await redis.setex(f"{REVOKED_JTI_PREFIX}{access_jti}", remaining_ttl, "1")
-
     if refresh_token:
         stored = await repository.get_refresh_token_by_hash(session, hash_token(refresh_token))
         if stored is not None and stored.user_id == user.id:
@@ -261,6 +267,22 @@ async def logout(
                 ip_address=ip_address,
                 user_agent=user_agent,
             )
+
+    remaining_ttl = max(1, access_exp - int(datetime.now(UTC).timestamp()))
+    try:
+        await redis.setex(f"{REVOKED_JTI_PREFIX}{access_jti}", remaining_ttl, "1")
+    except RedisError as exc:
+        # Persist refresh-token family revocation & audit event before failing closed on Redis.
+        await session.commit()
+        logger.warning(
+            "auth_logout_revocation_store_unavailable",
+            reason=classify_redis_error(exc),
+            error_type=type(exc).__name__,
+        )
+        raise ServiceUnavailableError(
+            "Refresh session revoked, but access-token revocation store is unavailable.",
+            code="AUTH_REVOCATION_UNAVAILABLE",
+        ) from exc
 
 
 async def build_me_response(

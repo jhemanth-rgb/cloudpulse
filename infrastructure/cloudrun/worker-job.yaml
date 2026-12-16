@@ -1,0 +1,46 @@
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: cloudpulse-ingestion-worker
+spec:
+  template:
+    spec:
+      parallelism: 1
+      taskCount: 1
+      template:
+        spec:
+          maxRetries: 2
+          timeoutSeconds: 600
+          serviceAccountName: REPLACE_CLOUDPULSE_WORKER_SERVICE_ACCOUNT
+          containers:
+            - image: REPLACE_CONTAINER_IMAGE_URI
+              command: ["arq"]
+              args: ["app.worker.main.WorkerSettings", "--burst"]
+              resources:
+                limits:
+                  cpu: "1"
+                  memory: 2Gi
+              env:
+                - name: ENVIRONMENT
+                  value: staging
+                - name: RUN_MIGRATIONS_ON_STARTUP
+                  value: "false"
+                - name: DB_USE_NULL_POOL
+                  value: "true"
+                - name: STORAGE_BACKEND
+                  value: s3
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: cloudpulse-database-url
+                      key: latest
+                - name: REDIS_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: cloudpulse-redis-url
+                      key: latest
+                - name: MASTER_KEK_B64
+                  valueFrom:
+                    secretKeyRef:
+                      name: cloudpulse-master-kek
+                      key: latest

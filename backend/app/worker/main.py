@@ -4,11 +4,13 @@ from typing import Any
 from arq.connections import RedisSettings
 
 from app.core.config import get_settings
-from app.core.database import check_database_ready, engine, worker_db_session
+from app.core.database import check_database_ready, engine
 from app.core.logging import configure_logging, get_logger
 from app.core.redis import close_redis_client
-from app.modules.ingestion.pipeline import run_ingestion_job
-from app.modules.ingestion.validator import UploadValidationError
+from app.modules.ingestion.queue_contract import (
+    BillingImportDispatchPayload,
+    execute_billing_import_job,
+)
 
 logger = get_logger("cloudpulse.worker")
 
@@ -30,29 +32,20 @@ async def process_billing_import(
     uploaded_by_str: str | None = None,
 ) -> dict[str, Any]:
     """Execute asynchronous billing ingestion job inside an RLS-scoped transaction."""
-    org_id = uuid.UUID(organization_id_str)
-    job_id = uuid.UUID(job_id_str)
-    uploaded_by = uuid.UUID(uploaded_by_str) if uploaded_by_str else None
-
-    async with worker_db_session() as session:
-        try:
-            job = await run_ingestion_job(
-                session,
-                organization_id=org_id,
-                job_id=job_id,
-                staging_key=staging_key,
-                original_filename=original_filename,
-                provider_hint=provider_hint,
-                uploaded_by=uploaded_by,
-            )
-            return {
-                "job_id": str(job.id),
-                "status": job.status,
-                "rows_inserted": job.rows_inserted,
-            }
-        except UploadValidationError as exc:
-            # Validation errors are permanent; do not retry
-            return {"job_id": str(job_id), "status": "failed", "error": exc.code}
+    payload = BillingImportDispatchPayload(
+        organization_id=uuid.UUID(organization_id_str),
+        job_id=uuid.UUID(job_id_str),
+        staging_key=staging_key,
+        original_filename=original_filename,
+        provider_hint=provider_hint,  # type: ignore[arg-type]
+        uploaded_by=uuid.UUID(uploaded_by_str) if uploaded_by_str else None,
+    )
+    attempt = max(1, int(ctx.get("job_try", 1)))
+    return await execute_billing_import_job(
+        payload,
+        attempt=attempt,
+        max_attempts=WorkerSettings.max_tries,
+    )
 
 
 async def on_startup(ctx: dict[str, Any]) -> None:

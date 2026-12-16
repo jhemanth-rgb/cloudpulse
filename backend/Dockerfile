@@ -11,8 +11,10 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
+ARG INSTALL_EXTRAS=dev
 COPY pyproject.toml ./
-RUN pip install --upgrade pip "setuptools>=78.1.1" && pip install -e ".[dev]"
+RUN pip install --upgrade pip "setuptools>=78.1.1" \
+    && if [ "$INSTALL_EXTRAS" = "none" ]; then pip install -e .; else pip install -e ".[$INSTALL_EXTRAS]"; fi
 
 FROM python:3.12-slim AS runner
 
@@ -48,4 +50,4 @@ USER appuser
 EXPOSE 8000
 
 ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --timeout-keep-alive 30 --timeout-graceful-shutdown 25"]

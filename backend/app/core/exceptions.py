@@ -76,6 +76,22 @@ class BadRequestError(AppError):
         )
 
 
+class ServiceUnavailableError(AppError):
+    def __init__(
+        self,
+        message: str = "Service temporarily unavailable",
+        *,
+        code: str = "SERVICE_UNAVAILABLE",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code=code,
+            message=message,
+            details=details,
+        )
+
+
 def _request_id(request: Request) -> str:
     return getattr(request.state, "request_id", str(uuid.uuid4()))
 

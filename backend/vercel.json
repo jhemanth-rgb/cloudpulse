@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app/main.py": {
+      "maxDuration": 300,
+      "excludeFiles": "tests/**"
+    },
+    "app/worker/vercel_subscriber.py": {
+      "maxDuration": 300,
+      "excludeFiles": "tests/**"
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/v1/internal/ingestion/reconcile-stale",
+      "schedule": "0 2 * * *"
+    }
+  ]
+}

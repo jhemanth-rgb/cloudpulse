@@ -10,6 +10,7 @@ router = APIRouter(tags=["Health"])
 
 
 @router.get("/health")
+@router.get("/api/v1/health")
 async def liveness() -> dict[str, str]:
     """Basic process liveness probe."""
     settings = get_settings()
@@ -22,6 +23,7 @@ async def liveness() -> dict[str, str]:
 
 
 @router.get("/ready")
+@router.get("/api/v1/health/ready")
 async def readiness() -> JSONResponse:
     """Dependency readiness probe checking PostgreSQL and Redis."""
     db_ok = False

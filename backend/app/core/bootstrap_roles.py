@@ -16,6 +16,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_settings
+from app.core.database import prepare_asyncpg_connection
 
 _SAFE_ROLE_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 
@@ -116,7 +117,8 @@ async def bootstrap_roles(phase: str) -> None:
     if not _SAFE_ROLE_RE.fullmatch(app_role):
         raise ValueError(f"Unsafe runtime database role name: {app_role!r}")
 
-    engine = create_async_engine(settings.migration_database_url, pool_pre_ping=True)
+    mig_dsn, connect_args = prepare_asyncpg_connection(settings.migration_database_url)
+    engine = create_async_engine(mig_dsn, pool_pre_ping=True, connect_args=connect_args)
     try:
         async with engine.begin() as conn:
             await conn.execute(

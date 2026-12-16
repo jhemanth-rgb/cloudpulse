@@ -6,7 +6,7 @@ from pathlib import Path
 
 import duckdb
 
-from app.core.storage import ObjectNotFoundError, StorageBackend
+from app.core.storage import ObjectNotFoundError, StorageBackend, validate_org_key
 from app.modules.analytics.schemas import (
     ParquetAnalyticsResponse,
     ParquetServiceItem,
@@ -22,6 +22,8 @@ def _extract_object_key(uri_or_key: str) -> str:
         return key
     if uri_or_key.startswith("local://"):
         return uri_or_key[len("local://") :]
+    if uri_or_key.startswith("vercel-blob://"):
+        return uri_or_key[len("vercel-blob://") :]
     return uri_or_key.lstrip("/")
 
 
@@ -45,15 +47,13 @@ def query_parquet_summary(
             query_duration_ms=round(elapsed_ms, 2),
         )
 
-    org_prefix = f"orgs/{organization_id}/"
     local_paths: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="cloudpulse_duckdb_") as tmpdir:
         tmp_root = Path(tmpdir)
         for idx, raw_uri in enumerate(parquet_keys):
             key = _extract_object_key(raw_uri)
-            if not key.startswith(org_prefix):
-                raise ValueError(f"Cross-tenant Parquet access denied for key: {raw_uri}")
+            validate_org_key(key, expected_organization_id=organization_id)
             dest = tmp_root / f"part_{idx}.parquet"
             try:
                 storage.download_to_path(key, dest)

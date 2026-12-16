@@ -21,6 +21,7 @@ from app.modules.connections.router import router as connections_router
 from app.modules.demo.router import router as demo_router
 from app.modules.forecasting.router import budgets_router, forecasting_router
 from app.modules.health.router import router as health_router
+from app.modules.ingestion.router import internal_router as internal_ingestion_router
 from app.modules.ingestion.router import router as ingestion_router
 from app.modules.intelligence.router import anomalies_router, waste_router
 from app.modules.optimization.router import optimization_router, savings_ledger_router
@@ -118,6 +119,7 @@ def create_app() -> FastAPI:
     app.include_router(connections_router, prefix=api_prefix)
     app.include_router(audit_router, prefix=api_prefix)
     app.include_router(ingestion_router, prefix=api_prefix)
+    app.include_router(internal_ingestion_router, prefix=api_prefix)
     app.include_router(analytics_router, prefix=api_prefix)
     app.include_router(anomalies_router, prefix=api_prefix)
     app.include_router(waste_router, prefix=api_prefix)

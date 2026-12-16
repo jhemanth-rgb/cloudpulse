@@ -27,10 +27,19 @@ REDACTED_KEYS = {
     "encrypted_dek",
     "external_id",
     "api_key",
+    "database_url",
+    "migration_database_url",
+    "redis_url",
+    "dsn",
+    "connection_string",
+    "blob_read_write_token",
+    "cron_secret",
+    "internal_cron_secret",
 }
 
 _SENSITIVE_SUBSTRINGS = ("password", "secret", "token", "private_key", "kek")
 _CONTROL_CHARS_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_DSN_CRED_RE = re.compile(r"((?:postgres(?:ql)?(?:\+\w+)?|rediss?)://[^:\s/@]+:)[^@\s]+(@)")
 
 
 def _sanitize_value(value: Any, *, key_name: str = "") -> Any:
@@ -39,8 +48,9 @@ def _sanitize_value(value: Any, *, key_name: str = "") -> Any:
         return "[REDACTED]"
 
     if isinstance(value, str):
-        # Strip CRLF / control characters to neutralize log injection.
-        return _CONTROL_CHARS_RE.sub(" ", value)
+        # Strip CRLF/control chars for log-injection safety and scrub inline DSN passwords.
+        cleaned = _CONTROL_CHARS_RE.sub(" ", value)
+        return _DSN_CRED_RE.sub(r"\1[REDACTED]\2", cleaned)
     if isinstance(value, dict):
         return {k: _sanitize_value(v, key_name=str(k)) for k, v in value.items()}
     if isinstance(value, list):

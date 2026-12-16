@@ -129,6 +129,15 @@ export interface PresignUploadResponse {
   max_upload_bytes: number;
 }
 
+export interface BlobClientTokenResponse {
+  upload_id: string;
+  storage_key: string;
+  content_type: string;
+  max_upload_bytes: number;
+  expires_in_seconds: number;
+  client_token: string;
+}
+
 export interface ImportJobOut {
   id: string;
   organization_id: string;

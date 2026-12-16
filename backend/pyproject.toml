@@ -28,7 +28,15 @@ dependencies = [
     "boto3>=1.35.0,<2.0.0",
     "statsforecast>=2.0.0,<3.0.0",
     "pandas>=2.2.0,<3.0.0",
+    "vercel-queue>=0.11.4,<1.0.0",
+    "vercel-blob>=0.6.4,<1.0.0",
 ]
+
+[tool.vercel]
+entrypoint = "app.main:app"
+
+[[tool.vercel.subscribers]]
+entrypoint = "app.worker.vercel_subscriber"
 
 [project.optional-dependencies]
 dev = [

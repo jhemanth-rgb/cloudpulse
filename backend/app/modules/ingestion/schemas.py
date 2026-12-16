@@ -22,6 +22,21 @@ class PresignUploadResponse(BaseModel):
     max_upload_bytes: int
 
 
+class AuthorizeClientUploadResponse(BaseModel):
+    upload_id: uuid.UUID
+    organization_id: uuid.UUID
+    storage_key: str
+    content_type: str
+    max_upload_bytes: int
+    expires_in_seconds: int
+
+
+class ReconcileStaleJobsResponse(BaseModel):
+    reconciled_count: int
+    cutoff: datetime
+    job_ids: list[uuid.UUID]
+
+
 class CompleteUploadRequest(BaseModel):
     upload_id: uuid.UUID
     storage_key: str = Field(min_length=10, max_length=512)

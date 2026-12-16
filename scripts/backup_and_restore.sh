@@ -17,8 +17,21 @@ PG_CONTAINER="${PG_CONTAINER:-cloudpulse-postgres}"
 PG_OWNER="${POSTGRES_OWNER_USER:-cloudpulse_owner}"
 PG_LIVE_DB="${POSTGRES_DB:-cloudpulse}"
 
+# Optional external direct PostgreSQL source (e.g., Neon MIGRATION_DATABASE_URL without +asyncpg)
+# Rejects -pooler endpoints because pg_dump requires a direct non-pooled session.
+SOURCE_DATABASE_URL="${SOURCE_DATABASE_URL:-}"
+
 echo "==> [1/4] Creating compressed custom-format PostgreSQL dump: ${DUMP_FILE}"
-docker exec "$PG_CONTAINER" pg_dump -U "$PG_OWNER" -d "$PG_LIVE_DB" -Fc > "$DUMP_FILE"
+if [[ -n "$SOURCE_DATABASE_URL" ]]; then
+  if [[ "$SOURCE_DATABASE_URL" == *"-pooler"* ]]; then
+    echo "ERROR: SOURCE_DATABASE_URL must be a direct non-pooled endpoint (without '-pooler')." >&2
+    exit 1
+  fi
+  LIBPQ_URL="${SOURCE_DATABASE_URL/postgresql+asyncpg:\/\//postgresql://}"
+  docker exec "$PG_CONTAINER" pg_dump "$LIBPQ_URL" -Fc > "$DUMP_FILE"
+else
+  docker exec "$PG_CONTAINER" pg_dump -U "$PG_OWNER" -d "$PG_LIVE_DB" -Fc > "$DUMP_FILE"
+fi
 ls -lh "$DUMP_FILE"
 shasum -a 256 "$DUMP_FILE" > "${DUMP_FILE}.sha256"
 echo "==> [1/4] Checksum written: $(cat "${DUMP_FILE}.sha256")"

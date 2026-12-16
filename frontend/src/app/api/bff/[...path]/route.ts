@@ -1,123 +1,20 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-
-const ACCESS_COOKIE = "cp_access";
-const REFRESH_COOKIE = "cp_refresh";
-const CSRF_COOKIE = "cp_csrf";
+import {
+  ACCESS_COOKIE,
+  CSRF_COOKIE,
+  REFRESH_COOKIE,
+  clearSessionCookies,
+  getBackendBaseUrl,
+  isHttpsRequest,
+  refreshUpstreamSession,
+  setSessionCookies,
+  verifyCsrfAndOrigin,
+  type RotatedAuthPayload,
+} from "@/lib/bff-auth";
 
 const ALLOWED_PATH_RE =
   /^v1\/(auth|organizations|connections|audit-logs|ingestion|analytics|anomalies|waste|forecasting|budgets|optimization|savings-ledger|demo)(\/.*)?$/;
-
-function getBackendBaseUrl(): string {
-  const raw =
-    process.env.BACKEND_INTERNAL_URL ||
-    process.env.NEXT_PUBLIC_API_URL ||
-    "http://localhost:8000";
-  return raw.replace(/\/+$/, "");
-}
-
-function isHttpsRequest(req: NextRequest): boolean {
-  const proto = req.headers.get("x-forwarded-proto");
-  if (proto) {
-    return proto.split(",")[0].trim() === "https";
-  }
-  return req.nextUrl.protocol === "https:";
-}
-
-function verifyCsrfAndOrigin(req: NextRequest): string | null {
-  const method = req.method.toUpperCase();
-  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
-    return null;
-  }
-
-  const expectedHost = (req.headers.get("x-forwarded-host") || req.headers.get("host") || "")
-    .split(",")[0]
-    .trim()
-    .toLowerCase();
-
-  const origin = req.headers.get("origin");
-  if (origin) {
-    try {
-      if (new URL(origin).host.toLowerCase() !== expectedHost) {
-        return "Cross-origin state-changing request rejected";
-      }
-    } catch {
-      return "Malformed Origin header";
-    }
-  } else {
-    const referer = req.headers.get("referer");
-    if (referer) {
-      try {
-        if (new URL(referer).host.toLowerCase() !== expectedHost) {
-          return "Cross-origin Referer rejected";
-        }
-      } catch {
-        return "Malformed Referer header";
-      }
-    }
-  }
-
-  const cookieToken = req.cookies.get(CSRF_COOKIE)?.value || "";
-  const headerToken = req.headers.get("x-csrf-token") || "";
-  if (cookieToken.length < 32 || headerToken.length < 32 || cookieToken.length !== headerToken.length) {
-    return "Missing or invalid CSRF token";
-  }
-  const matched = crypto.timingSafeEqual(Buffer.from(cookieToken), Buffer.from(headerToken));
-  return matched ? null : "CSRF token mismatch";
-}
-
-function setSessionCookies(
-  res: NextResponse,
-  req: NextRequest,
-  payload: { access_token: string; refresh_token?: string; expires_in?: number }
-) {
-  const secure = isHttpsRequest(req);
-  res.cookies.set({
-    name: ACCESS_COOKIE,
-    value: payload.access_token,
-    httpOnly: true,
-    sameSite: "lax",
-    secure,
-    path: "/",
-    maxAge: typeof payload.expires_in === "number" ? payload.expires_in : 900,
-  });
-  if (payload.refresh_token) {
-    res.cookies.set({
-      name: REFRESH_COOKIE,
-      value: payload.refresh_token,
-      httpOnly: true,
-      sameSite: "lax",
-      secure,
-      path: "/",
-      maxAge: 60 * 60 * 24 * 7,
-    });
-  } else {
-    res.cookies.set({
-      name: REFRESH_COOKIE,
-      value: "",
-      httpOnly: true,
-      sameSite: "lax",
-      secure,
-      path: "/",
-      maxAge: 0,
-    });
-  }
-}
-
-function clearSessionCookies(res: NextResponse, req: NextRequest) {
-  const secure = isHttpsRequest(req);
-  for (const name of [ACCESS_COOKIE, REFRESH_COOKIE]) {
-    res.cookies.set({
-      name,
-      value: "",
-      httpOnly: true,
-      sameSite: "lax",
-      secure,
-      path: "/",
-      maxAge: 0,
-    });
-  }
-}
 
 async function handleProxy(
   req: NextRequest,
@@ -140,7 +37,21 @@ async function handleProxy(
     );
   }
 
-  const backendBase = getBackendBaseUrl();
+  let backendBase: string;
+  try {
+    backendBase = getBackendBaseUrl();
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error: {
+          code: "BACKEND_UNCONFIGURED",
+          message: err instanceof Error ? err.message : "Backend URL is not configured",
+          details: {},
+        },
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
   const targetUrl = `${backendBase}/api/${relPath}${req.nextUrl.search}`;
 
   const rawBody =
@@ -180,12 +91,22 @@ async function handleProxy(
     });
   };
 
-  let upstream = await execUpstream(effectiveAccess);
-  let rotatedAuthPayload: {
-    access_token: string;
-    refresh_token?: string;
-    expires_in?: number;
-  } | null = null;
+  let upstream: Response;
+  try {
+    upstream = await execUpstream(effectiveAccess);
+  } catch {
+    return NextResponse.json(
+      {
+        error: {
+          code: "UPSTREAM_UNAVAILABLE",
+          message: "Backend service is temporarily unreachable.",
+          details: {},
+        },
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  let rotatedAuthPayload: RotatedAuthPayload | null = null;
 
   const isAuthBootstrapRoute =
     relPath === "v1/auth/login" ||
@@ -195,21 +116,24 @@ async function handleProxy(
     relPath === "v1/demo/session";
 
   if (upstream.status === 401 && refreshCookie && !isAuthBootstrapRoute) {
-    const refreshRes = await fetch(`${backendBase}/api/v1/auth/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: refreshCookie }),
-      cache: "no-store",
-    });
-    if (refreshRes.ok) {
-      const refreshed = (await refreshRes.json()) as {
-        access_token: string;
-        refresh_token?: string;
-        expires_in?: number;
-      };
+    const refreshed = await refreshUpstreamSession(backendBase, refreshCookie).catch(() => null);
+    if (refreshed) {
       rotatedAuthPayload = refreshed;
       effectiveAccess = refreshed.access_token;
-      upstream = await execUpstream(effectiveAccess);
+      try {
+        upstream = await execUpstream(effectiveAccess);
+      } catch {
+        return NextResponse.json(
+          {
+            error: {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "Backend service is temporarily unreachable.",
+              details: {},
+            },
+          },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
     }
   }
 
@@ -244,7 +168,19 @@ async function handleProxy(
     return passthrough;
   }
 
-  const jsonBody = (await upstream.json()) as Record<string, unknown>;
+  const rawText = await upstream.text();
+  let jsonBody: Record<string, unknown>;
+  try {
+    jsonBody = JSON.parse(rawText) as Record<string, unknown>;
+  } catch {
+    jsonBody = {
+      error: {
+        code: upstream.status === 503 ? "SERVICE_UNAVAILABLE" : "UPSTREAM_ERROR",
+        message: "Upstream returned an unexpected non-JSON response.",
+        details: {},
+      },
+    };
+  }
   const isTokenIssuer =
     upstream.ok &&
     (relPath === "v1/auth/login" ||

@@ -1,0 +1,73 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: cloudpulse-api
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/startup-cpu-boost: "true"
+        run.googleapis.com/cpu-throttling: "true"
+    spec:
+      containerConcurrency: 40
+      timeoutSeconds: 300
+      serviceAccountName: REPLACE_CLOUDPULSE_API_SERVICE_ACCOUNT
+      containers:
+        - image: REPLACE_CONTAINER_IMAGE_URI
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: 2Gi
+          env:
+            - name: ENVIRONMENT
+              value: staging
+            - name: RUN_MIGRATIONS_ON_STARTUP
+              value: "false"
+            - name: DB_USE_NULL_POOL
+              value: "true"
+            - name: JOB_RUNNER_MODE
+              value: arq
+            - name: STORAGE_BACKEND
+              value: s3
+            - name: ENABLE_PUBLIC_DEMO
+              value: "false"
+            - name: TRUSTED_PROXY_HOPS
+              value: "1"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cloudpulse-database-url
+                  key: latest
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cloudpulse-redis-url
+                  key: latest
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cloudpulse-jwt-secret
+                  key: latest
+            - name: MASTER_KEK_B64
+              valueFrom:
+                secretKeyRef:
+                  name: cloudpulse-master-kek
+                  key: latest
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 30

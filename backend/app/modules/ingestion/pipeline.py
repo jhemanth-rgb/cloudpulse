@@ -469,14 +469,19 @@ async def run_ingestion_job(
             storage_backend.delete_object(staging_key)
             await session.commit()
 
-            # Invalidate org analytics cache cleanly
+            # Invalidate org analytics cache cleanly using non-blocking SCAN
             try:
                 redis = get_redis_client()
-                keys = await redis.keys(f"cp:v1:org:{organization_id}:*")
+                keys = [
+                    k
+                    async for k in redis.scan_iter(
+                        match=f"cp:v1:org:{organization_id}:*", count=100
+                    )
+                ]
                 if keys:
                     await redis.delete(*keys)
             except Exception as cache_exc:
-                logger.warning("cache_invalidation_skipped", error=str(cache_exc))
+                logger.warning("cache_invalidation_skipped", error_type=type(cache_exc).__name__)
 
             logger.info(
                 "ingestion_job_completed",

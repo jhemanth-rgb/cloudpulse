@@ -1,21 +1,29 @@
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
-from arq.connections import RedisSettings, create_pool
 from fastapi import status
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.database import set_tenant_context
 from app.core.exceptions import AppError, BadRequestError, ForbiddenError, NotFoundError
-from app.core.storage import ObjectNotFoundError, get_storage_backend
+from app.core.storage import (
+    ObjectNotFoundError,
+    StorageOperationNotSupportedError,
+    get_storage_backend,
+)
 from app.dependencies.auth import TenantContext
 from app.modules.audit import service as audit_service
 from app.modules.connections import repository as connections_repository
 from app.modules.ingestion import repository
+from app.modules.ingestion.dispatcher import QueueDispatchError, get_ingestion_dispatcher
 from app.modules.ingestion.models import BillingImportJob, RawBillingFile
+from app.modules.ingestion.queue_contract import BillingImportDispatchPayload
 from app.modules.ingestion.sanitizer import sanitize_filename
 from app.modules.ingestion.schemas import (
+    AuthorizeClientUploadResponse,
     CompleteUploadRequest,
     FreshnessSummaryResponse,
     ImportJobListResponse,
@@ -23,6 +31,7 @@ from app.modules.ingestion.schemas import (
     PresignUploadRequest,
     PresignUploadResponse,
     ProviderFreshnessItem,
+    ReconcileStaleJobsResponse,
 )
 from app.modules.ingestion.validator import UploadValidationError, detect_file_format_from_name
 
@@ -56,9 +65,9 @@ def _to_job_out(job: BillingImportJob, raw_file: RawBillingFile | None = None) -
     )
 
 
-async def presign_upload(
+def _prepare_staging_upload(
     tenant: TenantContext, payload: PresignUploadRequest
-) -> PresignUploadResponse:
+) -> tuple[uuid.UUID, str, int]:
     settings = get_settings()
     if payload.file_size_bytes > settings.max_upload_bytes:
         limit = settings.max_upload_bytes
@@ -73,11 +82,41 @@ async def presign_upload(
         raise BadRequestError(exc.message, details={"code": exc.code}) from exc
 
     upload_id = uuid.uuid4()
-    storage = get_storage_backend()
-    key = storage.build_staging_key(tenant.organization_id, upload_id, safe_name)
-    upload_url = storage.generate_presigned_put_url(
-        key, content_type=payload.content_type, expires_seconds=300
+    key = get_storage_backend().build_staging_key(tenant.organization_id, upload_id, safe_name)
+    return upload_id, key, settings.max_upload_bytes
+
+
+async def authorize_client_upload(
+    tenant: TenantContext, payload: PresignUploadRequest
+) -> AuthorizeClientUploadResponse:
+    """Validate upload constraints and mint deterministic tenant-scoped key for BFF Blob tokens."""
+    upload_id, key, max_bytes = _prepare_staging_upload(tenant, payload)
+    clean_ct = payload.content_type.split(";")[0].strip().lower()
+    return AuthorizeClientUploadResponse(
+        upload_id=upload_id,
+        organization_id=tenant.organization_id,
+        storage_key=key,
+        content_type=clean_ct,
+        max_upload_bytes=max_bytes,
+        expires_in_seconds=300,
     )
+
+
+async def presign_upload(
+    tenant: TenantContext, payload: PresignUploadRequest
+) -> PresignUploadResponse:
+    upload_id, key, max_bytes = _prepare_staging_upload(tenant, payload)
+    storage = get_storage_backend()
+    try:
+        upload_url = storage.generate_presigned_put_url(
+            key, content_type=payload.content_type, expires_seconds=300
+        )
+    except StorageOperationNotSupportedError as exc:
+        raise AppError(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            code="PRESIGNED_URL_UNSUPPORTED",
+            message=str(exc),
+        ) from exc
 
     return PresignUploadResponse(
         upload_id=upload_id,
@@ -85,7 +124,56 @@ async def presign_upload(
         upload_url=upload_url,
         method="PUT",
         expires_in_seconds=300,
-        max_upload_bytes=settings.max_upload_bytes,
+        max_upload_bytes=max_bytes,
+    )
+
+
+async def reconcile_stale_jobs(
+    session: AsyncSession, *, stale_minutes: int | None = None
+) -> ReconcileStaleJobsResponse:
+    """Fail stale uncompleted ingestion jobs per-tenant under FORCE ROW LEVEL SECURITY."""
+    settings = get_settings()
+    cutoff_mins = (
+        stale_minutes if stale_minutes is not None else settings.stale_ingestion_job_minutes
+    )
+    cutoff = datetime.now(UTC) - timedelta(minutes=cutoff_mins)
+
+    stale_rows = (
+        await session.execute(
+            text("SELECT job_id, organization_id, status FROM ingestion_list_stale_jobs(:cutoff)"),
+            {"cutoff": cutoff},
+        )
+    ).all()
+
+    reconciled_ids: list[uuid.UUID] = []
+    for job_id, org_id, prior_status in stale_rows:
+        await set_tenant_context(session, org_id)
+        job = await repository.get_import_job(session, organization_id=org_id, job_id=job_id)
+        if job is None or job.status in {"completed", "duplicate_skipped", "failed"}:
+            continue
+        job.status = "failed"
+        job.error_detail = (
+            f"Background ingestion job timed out before completion (reconciled from {prior_status})"
+        )
+        job.completed_at = datetime.now(UTC)
+        await audit_service.record_event(
+            session,
+            organization_id=org_id,
+            actor_user_id=None,
+            action="ingestion.reconciled_stale",
+            resource_type="billing_import_job",
+            resource_id=str(job.id),
+            ip_address=None,
+            user_agent="internal-cron",
+            details={"prior_status": prior_status, "cutoff": cutoff.isoformat()},
+        )
+        await session.commit()
+        reconciled_ids.append(job.id)
+
+    return ReconcileStaleJobsResponse(
+        reconciled_count=len(reconciled_ids),
+        cutoff=cutoff,
+        job_ids=reconciled_ids,
     )
 
 
@@ -151,21 +239,22 @@ async def complete_upload(
     )
     await session.commit()
 
-    # Dispatch async ARQ background worker job
-    arq_pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
+    # Dispatch asynchronous background worker job (ARQ locally or Vercel Queues on Vercel)
+    dispatch_payload = BillingImportDispatchPayload(
+        organization_id=tenant.organization_id,
+        job_id=job.id,
+        staging_key=payload.storage_key,
+        original_filename=safe_name,
+        provider_hint=payload.provider_hint,
+        uploaded_by=tenant.user.id,
+    )
+    dispatcher = get_ingestion_dispatcher()
     try:
-        await arq_pool.enqueue_job(
-            "process_billing_import",
-            str(tenant.organization_id),
-            str(job.id),
-            payload.storage_key,
-            safe_name,
-            payload.provider_hint,
-            str(tenant.user.id),
-        )
-    except Exception as exc:
+        await dispatcher.dispatch_billing_import(dispatch_payload)
+    except (QueueDispatchError, Exception) as exc:
+        await set_tenant_context(session, tenant.organization_id)
         job.status = "failed"
-        job.error_detail = f"Failed to enqueue ingestion job: {str(exc)[:300]}"
+        job.error_detail = f"Failed to enqueue ingestion job: {type(exc).__name__}"
         await session.commit()
         raise AppError(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -174,8 +263,6 @@ async def complete_upload(
                 "Background queue temporarily unavailable; import marked failed for safe retry."
             ),
         ) from exc
-    finally:
-        await arq_pool.close()
 
     return _to_job_out(job)
 

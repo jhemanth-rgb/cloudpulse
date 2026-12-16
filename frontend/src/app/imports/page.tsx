@@ -14,9 +14,11 @@ import { AppShell } from "@/components/layout/AppShell";
 import { EmptyState } from "@/components/states/EmptyState";
 import { ErrorBanner } from "@/components/states/ErrorBanner";
 import { LoadingState } from "@/components/states/LoadingState";
-import { apiRequest } from "@/lib/api";
+import { put as putVercelBlob } from "@vercel/blob/client";
+import { ApiError, apiRequest } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import type {
+  BlobClientTokenResponse,
   FreshnessSummaryResponse,
   ImportJobListResponse,
   ImportJobOut,
@@ -114,26 +116,63 @@ export default function BillingImportsPage() {
 
     try {
       const contentType = selectedFile.type || guessContentType(selectedFile.name);
-      const presign = await apiRequest<PresignUploadResponse>("/api/v1/ingestion/uploads/presign", {
-        method: "POST",
-        accessToken,
-        organizationId: activeOrgId,
-        body: JSON.stringify({
-          filename: selectedFile.name,
-          file_size_bytes: selectedFile.size,
-          content_type: contentType,
-          provider_hint: providerHint,
-        }),
-      });
+      let uploadId: string;
+      let storageKey: string;
 
-      const putResponse = await fetch(presign.upload_url, {
-        method: "PUT",
-        headers: { "Content-Type": contentType },
-        body: selectedFile,
-      });
+      try {
+        const presign = await apiRequest<PresignUploadResponse>("/api/v1/ingestion/uploads/presign", {
+          method: "POST",
+          accessToken,
+          organizationId: activeOrgId,
+          body: JSON.stringify({
+            filename: selectedFile.name,
+            file_size_bytes: selectedFile.size,
+            content_type: contentType,
+            provider_hint: providerHint,
+          }),
+        });
 
-      if (!putResponse.ok) {
-        throw new Error(`Object storage upload failed with status ${putResponse.status}`);
+        const putResponse = await fetch(presign.upload_url, {
+          method: "PUT",
+          headers: { "Content-Type": contentType },
+          body: selectedFile,
+        });
+
+        if (!putResponse.ok) {
+          throw new Error(`Object storage upload failed with status ${putResponse.status}`);
+        }
+        uploadId = presign.upload_id;
+        storageKey = presign.storage_key;
+      } catch (presignErr) {
+        if (
+          !(presignErr instanceof ApiError) ||
+          presignErr.status !== 501 ||
+          presignErr.code !== "PRESIGNED_URL_UNSUPPORTED"
+        ) {
+          throw presignErr;
+        }
+        const blobAuth = await apiRequest<BlobClientTokenResponse>(
+          "/api/bff/v1/ingestion/blob-upload",
+          {
+            method: "POST",
+            accessToken,
+            organizationId: activeOrgId,
+            body: JSON.stringify({
+              filename: selectedFile.name,
+              file_size_bytes: selectedFile.size,
+              content_type: contentType,
+              provider_hint: providerHint,
+            }),
+          }
+        );
+        await putVercelBlob(blobAuth.storage_key, selectedFile, {
+          access: "private",
+          token: blobAuth.client_token,
+          contentType,
+          multipart: selectedFile.size > 4 * 1024 * 1024,
+        });
+        uploadId = blobAuth.upload_id;
+        storageKey = blobAuth.storage_key;
       }
 
       const job = await apiRequest<ImportJobOut>("/api/v1/ingestion/uploads/complete", {
@@ -141,8 +180,8 @@ export default function BillingImportsPage() {
         accessToken,
         organizationId: activeOrgId,
         body: JSON.stringify({
-          upload_id: presign.upload_id,
-          storage_key: presign.storage_key,
+          upload_id: uploadId,
+          storage_key: storageKey,
           original_filename: selectedFile.name,
           provider_hint: providerHint,
           period_status: periodStatus,

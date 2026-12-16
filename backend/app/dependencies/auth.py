@@ -7,18 +7,26 @@ import jwt
 from fastapi import Depends, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session, set_tenant_context
-from app.core.exceptions import BadRequestError, ForbiddenError, UnauthorizedError
-from app.core.redis import get_redis
+from app.core.exceptions import (
+    BadRequestError,
+    ForbiddenError,
+    ServiceUnavailableError,
+    UnauthorizedError,
+)
+from app.core.logging import get_logger
+from app.core.redis import classify_redis_error, get_redis
 from app.core.security import decode_access_token
 from app.modules.auth import repository as auth_repository
 from app.modules.auth.models import User
 from app.modules.auth.service import REVOKED_JTI_PREFIX
 
 bearer_scheme = HTTPBearer(auto_error=False)
+logger = get_logger("cloudpulse.auth_dependency")
 
 
 @dataclass(frozen=True)
@@ -53,14 +61,32 @@ async def get_authenticated_principal(
     except jwt.PyJWTError as exc:
         raise UnauthorizedError("Invalid or expired access token") from exc
 
-    jti = str(payload["jti"])
-    if await redis.get(f"{REVOKED_JTI_PREFIX}{jti}"):
+    raw_jti = payload.get("jti")
+    if not isinstance(raw_jti, str) or not raw_jti.strip():
+        raise UnauthorizedError("Malformed token identifier")
+    jti = raw_jti
+
+    try:
+        is_revoked = await redis.get(f"{REVOKED_JTI_PREFIX}{jti}")
+    except RedisError as exc:
+        logger.warning(
+            "auth_revocation_check_unavailable",
+            reason=classify_redis_error(exc),
+            error_type=type(exc).__name__,
+        )
+        raise ServiceUnavailableError(
+            "Authentication service cannot verify token revocation status; try again shortly.",
+            code="AUTH_REVOCATION_UNAVAILABLE",
+        ) from exc
+
+    if is_revoked:
         raise UnauthorizedError("Access token has been revoked")
 
     try:
         user_id = uuid.UUID(str(payload["sub"]))
-    except ValueError as exc:
-        raise UnauthorizedError("Malformed subject claim") from exc
+        exp_ts = int(payload["exp"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise UnauthorizedError("Malformed token claims") from exc
 
     user = await auth_repository.get_user_by_id(session, user_id)
     if user is None or not user.is_active:
@@ -73,7 +99,7 @@ async def get_authenticated_principal(
     return AuthenticatedPrincipal(
         user=user,
         jti=jti,
-        exp=int(payload["exp"]),
+        exp=exp_ts,
         is_demo=token_is_demo,
     )
 
