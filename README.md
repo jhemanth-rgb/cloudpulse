@@ -2,81 +2,75 @@
 
 **Cloud Intelligence. Spend Smarter.**
 
-CLOUDPULSE is a multi-cloud FinOps intelligence platform built on a provider-independent FOCUS-aligned core (`OBSERVE → EXPLAIN → DECIDE → SIMULATE → VERIFY`).
+CLOUDPULSE is an open, multi-cloud FinOps intelligence platform built on a provider-independent **FOCUS 1.2**-aligned canonical core (`OBSERVE -> EXPLAIN -> DECIDE -> SIMULATE -> VERIFY`).
 
-> **Project Status:** **Stage 3 (Repository Foundation & Core Infrastructure)** complete. Core database schema with PostgreSQL Row-Level Security (RLS), Argon2id/JWT auth + RBAC, ARQ/Redis worker foundation, Next.js dark-slate shell, Docker Compose, and CI pipelines are implemented. Billing ingestion, cloud adapters, and analytical intelligence engines follow in Stages 4–5 (see [IMPLEMENTATION_ROADMAP.md](docs/IMPLEMENTATION_ROADMAP.md)).
+> **Current Status:** Deployed and verified on **Vercel Hobby Preview** (`stage-11-serverless-compat`) using **Neon PostgreSQL Free**, **Upstash Redis Free (`rediss://`)**, and **Private Vercel Blob**, at **\$0.00 / ₹0** infrastructure cost. Production promotion (`main`) remains intentionally gated on explicit review.
 
 ---
 
 ## Architecture Overview
 
-* **Frontend:** Next.js (App Router), TypeScript, Tailwind CSS, Apache ECharts
-* **Backend:** Python 3.12+, FastAPI, Pydantic v2, SQLAlchemy 2.x (Async), Alembic
-* **Async & Data:** Redis 7, ARQ Workers, PostgreSQL 16 (`FORCE ROW LEVEL SECURITY` + `SET LOCAL` tenant scoping)
-* **Documentation:** Full Stage 1 Discovery & Stage 2 Engineering Blueprint inside [`docs/`](docs/)
+- **Frontend:** Next.js 16.5.1 (App Router), React, TypeScript, Tailwind CSS, Apache ECharts, Server-side BFF with HttpOnly cookies + Double-Submit CSRF protection
+- **Backend:** Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2.0 (Async), Alembic, Polars, DuckDB, StatsForecast
+- **Database:** PostgreSQL 16 (`FORCE ROW LEVEL SECURITY` on 19 tenant-scoped tables + `NUMERIC(18, 6)` fixed-point precision + partitioned canonical fact table)
+- **Redis & Revocation:** Redis (`rediss://` TLS 1.3 on Upstash Free), fail-closed JWT JTI revocation, atomic Lua rate limiting
+- **Object Storage:** Private Vercel Blob (`vercel_blob`) in Preview/Serverless; MinIO (`s3`) in local Docker Compose
+- **Background Processing:**
+  - **Local / Containers (`JOB_RUNNER_MODE=arq`):** Dedicated ARQ + Redis worker (`cloudpulse-worker`)
+  - **Vercel Hobby Serverless (`JOB_RUNNER_MODE=db_durable`):** PostgreSQL-backed durable state machine with atomic `claim_import_job_for_execution`, bounded retries, dead-letter tracking, manual `/jobs/{id}/retry`, and daily scheduled stale-job reconciliation (`0 2 * * *`)
+
+---
+
+## Documentation Index
+
+| Document | Scope |
+|---|---|
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | System topology, BFF/Service Bindings, FOCUS pipeline, RLS & Analytics data flow |
+| [DEPLOYMENT.md](docs/DEPLOYMENT.md) | Local Docker Compose setup and Zero-Cost Vercel Hobby + Neon + Upstash + Blob deployment |
+| [SECURITY.md](docs/SECURITY.md) | Auth/JWT/CSRF, Argon2id, RLS enforcement, KMS envelope encryption, CORS, & audit logs |
+| [BACKGROUND_JOBS.md](docs/BACKGROUND_JOBS.md) | Comparison of ARQ, Vercel Queues (Hobby limitation), DB-durable execution, retries & recovery |
+| [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) | Free-tier quotas, Hobby platform constraints, and commercial SaaS prerequisites |
+| [FINAL_READINESS_AUDIT.md](docs/FINAL_READINESS_AUDIT.md) | Complete Stage 13 readiness verdict across Staging, Security, Tests, and SaaS posture |
 
 ---
 
 ## Local Development Setup (Docker Compose)
 
-### 1. Prerequisites
-* Docker & Docker Compose v2+
-* (Optional for host-only tooling) Python 3.12+, Node.js 20+
-
-### 2. Configure Environment
 ```bash
 cp .env.example .env
+docker compose up -d --build
 ```
-Review `.env` and update secrets if running outside local development (never commit `.env`).
 
-### 3. Start the Stack
-```bash
-docker compose up --build
-```
 Services started:
-* **Frontend (Next.js):** http://localhost:3000
-* **Backend API (FastAPI):** http://localhost:8000 (`/docs`, `/health`, `/ready`)
-* **PostgreSQL 16:** `localhost:5432`
-* **Redis 7:** `localhost:6379`
-* **ARQ Worker:** background container connected to Redis & PostgreSQL
+- **Frontend (Next.js):** `http://localhost:3000`
+- **Backend API (FastAPI):** `http://localhost:8000` (`/docs`, `/api/v1/health`, `/api/v1/health/ready`)
+- **PostgreSQL 16:** `localhost:5432`
+- **Redis 7:** `localhost:6379`
+- **MinIO (S3):** `localhost:9000` (Console `localhost:9001`)
+- **ARQ Worker:** `cloudpulse-worker`
 
-### 4. Apply Database Migrations
-Migrations run automatically in the `backend` entrypoint on startup, or manually via:
+Verify local stack health:
 ```bash
-docker compose exec backend alembic upgrade head
+./scripts/verify_stack.sh
 ```
 
 ---
 
-## Running Automated Tests Locally
+## Automated Verification Commands
 
-### Backend Tests (inside Docker against real Postgres + Redis)
 ```bash
-docker compose exec backend pytest -v
-docker compose exec backend ruff check app tests
-docker compose exec backend mypy app
-docker compose exec backend bandit -r app
-```
+# Backend lint, format, SAST, types, dependencies, and full pytest suite
+docker compose exec -T backend ruff check app tests
+docker compose exec -T backend ruff format --check app tests
+docker compose exec -T backend bandit -r app -ll
+docker compose exec -T backend mypy app
+docker compose exec -T backend python -m pip_audit --skip-editable -s osv
+docker compose exec -T -e ENVIRONMENT=test backend pytest -q
 
-### Frontend Checks
-```bash
-docker compose exec frontend npm run lint
-docker compose exec frontend npx tsc --noEmit
-docker compose exec frontend npm run build
-```
+# Frontend checks
+(cd frontend && npx tsc --noEmit && npm run lint && npm run build && npm audit --omit=dev --audit-level=high)
 
----
-
-## Repository Layout
-
-```text
-CLOUDPULSE/
-├── backend/            # FastAPI modular monolith, Alembic migrations, ARQ worker, pytest suite
-├── frontend/           # Next.js App Router dark-slate UI, Tailwind, Apache ECharts shell
-├── infrastructure/     # PostgreSQL role bootstrap & Docker support configs
-├── scripts/            # Developer helper scripts (verify_stack.sh, etc.)
-├── docs/               # Stage 1 Discovery, Stage 2 Architecture Blueprints & Stage Reports
-├── .github/workflows/  # CI pipelines (pytest, ruff, bandit, mypy, tsc, eslint, docker, gitleaks)
-├── docker-compose.yml
-└── .env.example
+# Secret scan & Playwright E2E
+gitleaks detect --source . --no-banner
+(cd e2e && npx playwright test)
 ```
