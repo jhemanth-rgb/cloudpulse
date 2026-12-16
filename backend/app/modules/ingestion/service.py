@@ -1,6 +1,7 @@
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Literal, cast
 
 from fastapi import status
 from sqlalchemy import text
@@ -8,7 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import set_tenant_context
-from app.core.exceptions import AppError, BadRequestError, ForbiddenError, NotFoundError
+from app.core.exceptions import (
+    AppError,
+    BadRequestError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+)
 from app.core.storage import (
     ObjectNotFoundError,
     StorageOperationNotSupportedError,
@@ -36,7 +43,48 @@ from app.modules.ingestion.schemas import (
 from app.modules.ingestion.validator import UploadValidationError, detect_file_format_from_name
 
 
+async def _refresh_durable_job_out(
+    session: AsyncSession, organization_id: uuid.UUID, job: BillingImportJob
+) -> ImportJobOut:
+    """Reload a job and any created RawBillingFile after synchronous db_durable execution."""
+    job_id = job.id
+    session.expire_all()
+    await set_tenant_context(session, organization_id)
+    refreshed = await repository.get_import_job(
+        session, organization_id=organization_id, job_id=job_id
+    )
+    if refreshed is None:
+        return _to_job_out(job)
+    raw_file = (
+        await session.get(RawBillingFile, refreshed.raw_file_id) if refreshed.raw_file_id else None
+    )
+    return _to_job_out(refreshed, raw_file)
+
+
+_VALID_HINTS: tuple[Literal["auto", "aws", "azure", "gcp", "focus"], ...] = (
+    "auto",
+    "aws",
+    "azure",
+    "gcp",
+    "focus",
+)
+
+
+def _normalize_provider_hint(raw: str) -> Literal["auto", "aws", "azure", "gcp", "focus"]:
+    return (
+        cast(Literal["auto", "aws", "azure", "gcp", "focus"], raw)
+        if raw in _VALID_HINTS
+        else "auto"
+    )
+
+
 def _to_job_out(job: BillingImportJob, raw_file: RawBillingFile | None = None) -> ImportJobOut:
+    dispatch_meta = (job.data_completeness_flags or {}).get("dispatch") or {}
+    fallback_name = (
+        str(dispatch_meta["original_filename"])
+        if isinstance(dispatch_meta, dict) and dispatch_meta.get("original_filename")
+        else None
+    )
     return ImportJobOut(
         id=job.id,
         organization_id=job.organization_id,
@@ -44,7 +92,7 @@ def _to_job_out(job: BillingImportJob, raw_file: RawBillingFile | None = None) -
         raw_file_id=job.raw_file_id,
         provider_key=job.provider_key,
         detected_schema=raw_file.detected_schema if raw_file else None,
-        original_filename=raw_file.original_filename if raw_file else None,
+        original_filename=raw_file.original_filename if raw_file else fallback_name,
         billing_period_start=job.billing_period_start,
         billing_period_end=job.billing_period_end,
         period_status=job.period_status,
@@ -151,6 +199,13 @@ async def reconcile_stale_jobs(
         job = await repository.get_import_job(session, organization_id=org_id, job_id=job_id)
         if job is None or job.status in {"completed", "duplicate_skipped", "failed"}:
             continue
+        flags = dict(job.data_completeness_flags or {})
+        dispatch_meta = dict(flags.get("dispatch") or {})
+        dispatch_meta["dead_letter"] = True
+        dispatch_meta["reconciled_stale"] = True
+        dispatch_meta["retryable"] = True
+        flags["dispatch"] = dispatch_meta
+        job.data_completeness_flags = flags
         job.status = "failed"
         job.error_detail = (
             f"Background ingestion job timed out before completion (reconciled from {prior_status})"
@@ -224,6 +279,19 @@ async def complete_upload(
         billing_period_end=placeholder_end,
         period_status=payload.period_status,
         status="queued",
+        data_completeness_flags={
+            "dispatch": {
+                "staging_key": payload.storage_key,
+                "original_filename": safe_name,
+                "provider_hint": payload.provider_hint,
+                "uploaded_by": str(tenant.user.id),
+                "attempt_count": 0,
+                "max_attempts": settings.vercel_queue_max_attempts,
+                "dead_letter": False,
+                "retryable": True,
+                "runner_mode": settings.job_runner_mode,
+            }
+        },
     )
     await repository.create_import_job(session, job)
     await audit_service.record_event(
@@ -239,7 +307,7 @@ async def complete_upload(
     )
     await session.commit()
 
-    # Dispatch asynchronous background worker job (ARQ locally or Vercel Queues on Vercel)
+    # Dispatch background ingestion job (ARQ locally, db_durable on Hobby, or vercel_queue)
     dispatch_payload = BillingImportDispatchPayload(
         organization_id=tenant.organization_id,
         job_id=job.id,
@@ -263,6 +331,96 @@ async def complete_upload(
                 "Background queue temporarily unavailable; import marked failed for safe retry."
             ),
         ) from exc
+
+    if settings.job_runner_mode == "db_durable":
+        return await _refresh_durable_job_out(session, tenant.organization_id, job)
+
+    return _to_job_out(job)
+
+
+async def retry_import_job(
+    session: AsyncSession, tenant: TenantContext, job_id: uuid.UUID
+) -> ImportJobOut:
+    """Safely re-dispatch a failed ingestion job if its staging payload remains intact."""
+    await set_tenant_context(session, tenant.organization_id)
+    job = await repository.get_import_job(
+        session, organization_id=tenant.organization_id, job_id=job_id
+    )
+    if job is None:
+        raise NotFoundError("Billing import job not found")
+    if job.status != "failed":
+        raise ConflictError(f"Only failed jobs can be retried (current status: {job.status}).")
+
+    flags = dict(job.data_completeness_flags or {})
+    dispatch_meta = dict(flags.get("dispatch") or {})
+    if dispatch_meta.get("retryable") is False:
+        raise BadRequestError(
+            "This failed upload has a permanent validation error and cannot be retried."
+        )
+
+    staging_key = str(dispatch_meta.get("staging_key") or "").strip()
+    original_filename = str(dispatch_meta.get("original_filename") or "").strip()
+    provider_hint = str(dispatch_meta.get("provider_hint") or "auto").strip()
+    if not staging_key or not original_filename:
+        raise BadRequestError(
+            "No durable staging metadata is available for this job; please re-upload the file."
+        )
+
+    storage = get_storage_backend()
+    try:
+        storage.head_object(staging_key)
+    except ObjectNotFoundError as exc:
+        raise NotFoundError(
+            "Staged upload object is no longer present in storage; please re-upload the file."
+        ) from exc
+
+    settings = get_settings()
+    dispatch_meta["manual_retry_count"] = int(dispatch_meta.get("manual_retry_count", 0)) + 1
+    dispatch_meta["dead_letter"] = False
+    dispatch_meta["runner_mode"] = settings.job_runner_mode
+    flags["dispatch"] = dispatch_meta
+
+    job.data_completeness_flags = flags
+    job.status = "queued"
+    job.error_detail = None
+    job.completed_at = None
+    await audit_service.record_event(
+        session,
+        organization_id=tenant.organization_id,
+        actor_user_id=tenant.user.id,
+        action="ingestion.retried",
+        resource_type="billing_import_job",
+        resource_id=str(job.id),
+        ip_address=tenant.ip_address,
+        user_agent=tenant.user_agent,
+        details={"manual_retry_count": dispatch_meta["manual_retry_count"]},
+    )
+    await session.commit()
+
+    dispatch_payload = BillingImportDispatchPayload(
+        organization_id=tenant.organization_id,
+        job_id=job.id,
+        staging_key=staging_key,
+        original_filename=original_filename,
+        provider_hint=_normalize_provider_hint(provider_hint),
+        uploaded_by=tenant.user.id,
+    )
+    dispatcher = get_ingestion_dispatcher()
+    try:
+        await dispatcher.dispatch_billing_import(dispatch_payload)
+    except (QueueDispatchError, Exception) as exc:
+        await set_tenant_context(session, tenant.organization_id)
+        job.status = "failed"
+        job.error_detail = f"Failed to enqueue retry: {type(exc).__name__}"
+        await session.commit()
+        raise AppError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="QUEUE_UNAVAILABLE",
+            message="Background queue temporarily unavailable; retry aborted.",
+        ) from exc
+
+    if settings.job_runner_mode == "db_durable":
+        return await _refresh_durable_job_out(session, tenant.organization_id, job)
 
     return _to_job_out(job)
 

@@ -103,19 +103,35 @@ async def run_ingestion_job(
     storage_backend = storage or get_storage_backend()
 
     await set_tenant_context(session, organization_id)
-    job = await repository.get_import_job(session, organization_id=organization_id, job_id=job_id)
-    if job is None:
+    existing = await repository.get_import_job(
+        session, organization_id=organization_id, job_id=job_id
+    )
+    if existing is None:
         raise ValueError(f"BillingImportJob {job_id} not found for org {organization_id}")
-    if job.status in {"completed", "duplicate_skipped"}:
-        return job
+    if existing.status in {"completed", "duplicate_skipped"}:
+        return existing
+
+    # Atomically transition queued/failed -> validating so concurrent workers cannot double-run
+    job = await repository.claim_import_job_for_execution(
+        session, organization_id=organization_id, job_id=job_id
+    )
+    await set_tenant_context(session, organization_id)
+    if job is None:
+        latest = await repository.get_import_job(
+            session, organization_id=organization_id, job_id=job_id
+        )
+        if latest is None:
+            raise ValueError(f"BillingImportJob {job_id} not found for org {organization_id}")
+        logger.info(
+            "ingestion_job_claim_skipped",
+            job_id=str(job_id),
+            organization_id=str(organization_id),
+            current_status=latest.status,
+        )
+        return latest
 
     org = await org_repository.get_organization_by_id(session, organization_id)
     reporting_currency = str(org.reporting_currency).strip().upper() if org else "USD"
-
-    job.started_at = datetime.now(UTC)
-    job.status = "validating"
-    await session.commit()
-    await set_tenant_context(session, organization_id)
 
     try:
         file_format: FileFormat = detect_file_format_from_name(original_filename)
@@ -500,10 +516,34 @@ async def run_ingestion_job(
             session, organization_id=organization_id, job_id=job_id
         )
         if failed_job is not None and failed_job.status not in {"completed", "duplicate_skipped"}:
+            flags = dict(failed_job.data_completeness_flags or {})
+            dispatch_meta = dict(flags.get("dispatch") or {})
+            dispatch_meta["dead_letter"] = True
+            dispatch_meta["retryable"] = False
+            dispatch_meta["failure_code"] = exc.code
+            flags["dispatch"] = dispatch_meta
+            failed_job.data_completeness_flags = flags
             failed_job.status = "failed"
             failed_job.error_detail = f"{exc.code}: {exc.message}"
             failed_job.completed_at = datetime.now(UTC)
+            await audit_service.record_event(
+                session,
+                organization_id=organization_id,
+                actor_user_id=uploaded_by,
+                action="ingestion.failed",
+                resource_type="billing_import_job",
+                resource_id=str(failed_job.id),
+                details={"code": exc.code, "dead_letter": True, "retryable": False},
+            )
             await session.commit()
+        try:
+            storage_backend.delete_object(staging_key)
+        except Exception as cleanup_exc:
+            logger.warning(
+                "staging_cleanup_failed",
+                job_id=str(job_id),
+                error_type=type(cleanup_exc).__name__,
+            )
         logger.warning("ingestion_validation_failed", job_id=str(job_id), code=exc.code)
         return failed_job or job
     except Exception as exc:
@@ -513,6 +553,12 @@ async def run_ingestion_job(
             session, organization_id=organization_id, job_id=job_id
         )
         if failed_job is not None and failed_job.status not in {"completed", "duplicate_skipped"}:
+            flags = dict(failed_job.data_completeness_flags or {})
+            dispatch_meta = dict(flags.get("dispatch") or {})
+            dispatch_meta["last_error"] = type(exc).__name__
+            dispatch_meta["retryable"] = True
+            flags["dispatch"] = dispatch_meta
+            failed_job.data_completeness_flags = flags
             failed_job.status = "failed"
             failed_job.error_detail = str(exc)[:1000]
             failed_job.completed_at = datetime.now(UTC)

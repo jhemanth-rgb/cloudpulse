@@ -91,6 +91,19 @@ async def get_import_job(
     return await service.get_job(session, tenant, job_id)
 
 
+@router.post(
+    "/jobs/{job_id}/retry",
+    response_model=ImportJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def retry_import_job(
+    job_id: uuid.UUID,
+    tenant: TenantContext = Depends(require_permission("uploads:create")),
+    session: AsyncSession = Depends(get_db_session),
+) -> ImportJobOut:
+    return await service.retry_import_job(session, tenant, job_id)
+
+
 @router.get("/freshness", response_model=FreshnessSummaryResponse)
 async def get_freshness_summary(
     tenant: TenantContext = Depends(require_permission("org:read")),

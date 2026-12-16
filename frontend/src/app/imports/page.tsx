@@ -7,6 +7,7 @@ import {
   Clock,
   FileSpreadsheet,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Upload,
 } from "lucide-react";
@@ -61,6 +62,7 @@ export default function BillingImportsPage() {
   const [providerHint, setProviderHint] = useState("auto");
   const [periodStatus, setPeriodStatus] = useState<"open" | "closed">("open");
   const [uploading, setUploading] = useState(false);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
@@ -189,7 +191,13 @@ export default function BillingImportsPage() {
       });
 
       setUploadNotice(
-        `Queued import job ${job.id.slice(0, 8)} for ${selectedFile.name}. Background ingestion is running.`
+        job.status === "completed"
+          ? `Completed import job ${job.id.slice(0, 8)} for ${selectedFile.name} (${(job.rows_inserted ?? 0).toLocaleString()} rows ingested).`
+          : job.status === "duplicate_skipped"
+            ? `Import job ${job.id.slice(0, 8)} matched an existing verified file checksum and skipped duplicate writes.`
+            : job.status === "failed"
+              ? `Import job ${job.id.slice(0, 8)} failed validation (${job.error_detail ?? "see job history"}).`
+              : `Queued import job ${job.id.slice(0, 8)} for ${selectedFile.name}. Background ingestion is running.`
       );
       setSelectedFile(null);
       await loadData();
@@ -197,6 +205,30 @@ export default function BillingImportsPage() {
       setUploadError(err instanceof Error ? err.message : "Failed to upload billing export.");
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleRetryJob = async (jobId: string) => {
+    if (!accessToken || !activeOrgId) return;
+    setRetryingJobId(jobId);
+    setUploadError(null);
+    setUploadNotice(null);
+    try {
+      const retried = await apiRequest<ImportJobOut>(`/api/v1/ingestion/jobs/${jobId}/retry`, {
+        method: "POST",
+        accessToken,
+        organizationId: activeOrgId,
+      });
+      setUploadNotice(
+        retried.status === "completed"
+          ? `Retry succeeded for job ${jobId.slice(0, 8)} (${(retried.rows_inserted ?? 0).toLocaleString()} rows ingested).`
+          : `Re-dispatched import job ${jobId.slice(0, 8)} (status: ${retried.status}).`
+      );
+      await loadData();
+    } catch (err) {
+      setUploadError(err instanceof ApiError ? err.message : "Failed to retry import job.");
+    } finally {
+      setRetryingJobId(null);
     }
   };
 
@@ -232,7 +264,7 @@ export default function BillingImportsPage() {
               <h2 className="text-sm font-semibold text-slate-100">Upload Billing Export</h2>
             </div>
             <span className="inline-flex items-center gap-1 rounded border border-emerald-500/20 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300">
-              <ShieldCheck className="h-3 w-3" /> Presigned Tenant-Scoped S3 Upload
+              <ShieldCheck className="h-3 w-3" /> Tenant-Scoped Encrypted Upload
             </span>
           </div>
 
@@ -431,7 +463,20 @@ export default function BillingImportsPage() {
                         </div>
                       </td>
                       <td className="px-4 py-3">
-                        <StatusBadge status={job.status} />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <StatusBadge status={job.status} />
+                          {canUpload && job.status === "failed" && (
+                            <button
+                              type="button"
+                              disabled={retryingJobId === job.id}
+                              onClick={() => void handleRetryJob(job.id)}
+                              className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              {retryingJobId === job.id ? "Retrying..." : "Retry"}
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td className="font-tabular px-4 py-3 text-right">
                         {(job.rows_inserted ?? 0).toLocaleString()} /{" "}

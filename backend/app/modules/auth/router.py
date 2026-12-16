@@ -121,7 +121,7 @@ async def logout(
         access_exp=principal.exp,
         refresh_token=payload.refresh_token if payload else None,
         active_org_id=org_uuid,
-        ip_address=request.client.host if request.client else None,
+        ip_address=extract_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

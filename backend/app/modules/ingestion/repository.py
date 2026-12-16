@@ -80,6 +80,41 @@ async def get_import_job(
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
+async def claim_import_job_for_execution(
+    session: AsyncSession, *, organization_id: uuid.UUID, job_id: uuid.UUID
+) -> BillingImportJob | None:
+    """Atomically claim a queued/failed import job under RLS to prevent duplicate execution."""
+    from app.core.database import set_tenant_context
+
+    await set_tenant_context(session, organization_id)
+    claimed = (
+        await session.execute(
+            text(
+                """
+                UPDATE billing_import_jobs
+                SET status = 'validating',
+                    started_at = COALESCE(started_at, now()),
+                    completed_at = NULL,
+                    error_detail = NULL
+                WHERE id = :job_id
+                  AND organization_id = :org_id
+                  AND status IN ('queued', 'failed')
+                RETURNING id
+                """
+            ),
+            {"job_id": job_id, "org_id": organization_id},
+        )
+    ).scalar_one_or_none()
+    if claimed is None:
+        return None
+    await session.commit()
+    await set_tenant_context(session, organization_id)
+    job = await get_import_job(session, organization_id=organization_id, job_id=job_id)
+    if job is not None:
+        await session.refresh(job)
+    return job
+
+
 async def list_import_jobs(
     session: AsyncSession, *, organization_id: uuid.UUID, limit: int = 50, offset: int = 0
 ) -> tuple[list[tuple[BillingImportJob, RawBillingFile | None]], int]:

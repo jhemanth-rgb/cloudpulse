@@ -15,14 +15,16 @@ import type {
 } from "@/lib/types";
 
 export default function SettingsPage() {
-  const { accessToken, activeOrgId, hasPermission, refreshSessionProfile } = useAuth();
+  const { user, accessToken, activeOrgId, isDemo, hasPermission, refreshSessionProfile } = useAuth();
 
   const [org, setOrg] = useState<OrganizationOut | null>(null);
   const [members, setMembers] = useState<MemberOut[]>([]);
   const [connections, setConnections] = useState<ConnectionOut[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogListResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   // Forms
   const [orgName, setOrgName] = useState("");
@@ -91,7 +93,9 @@ export default function SettingsPage() {
   const handleRenameOrg = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!accessToken || !activeOrgId) return;
+    setSaving(true);
     setError(null);
+    setSuccessMsg(null);
     try {
       await apiRequest<OrganizationOut>("/api/v1/organizations/current", {
         method: "PATCH",
@@ -101,15 +105,20 @@ export default function SettingsPage() {
       });
       await refreshSessionProfile();
       await loadData();
+      setSuccessMsg("Organization profile updated.");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to update organization.");
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleInviteMember = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!accessToken || !activeOrgId) return;
+    setSaving(true);
     setError(null);
+    setSuccessMsg(null);
     try {
       await apiRequest<MemberOut>("/api/v1/organizations/members", {
         method: "POST",
@@ -119,15 +128,44 @@ export default function SettingsPage() {
       });
       setInviteEmail("");
       await loadData();
+      setSuccessMsg("Organization member added.");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to add member.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRoleChange = async (
+    targetUserId: string,
+    roleName: "owner" | "admin" | "analyst" | "viewer"
+  ) => {
+    if (!accessToken || !activeOrgId) return;
+    setSaving(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      await apiRequest<MemberOut>(`/api/v1/organizations/members/${targetUserId}`, {
+        method: "PATCH",
+        accessToken,
+        organizationId: activeOrgId,
+        body: JSON.stringify({ role_name: roleName }),
+      });
+      await loadData();
+      setSuccessMsg("Member role updated.");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to update member role.");
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleCreateConnection = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!accessToken || !activeOrgId) return;
+    setSaving(true);
     setError(null);
+    setSuccessMsg(null);
     try {
       await apiRequest<ConnectionOut>("/api/v1/connections", {
         method: "POST",
@@ -143,14 +181,19 @@ export default function SettingsPage() {
       setConnName("");
       setAwsRoleArn("");
       await loadData();
+      setSuccessMsg("Cloud connection added.");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to create connection.");
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleDeleteConnection = async (id: string) => {
     if (!accessToken || !activeOrgId) return;
+    setSaving(true);
     setError(null);
+    setSuccessMsg(null);
     try {
       await apiRequest<void>(`/api/v1/connections/${id}`, {
         method: "DELETE",
@@ -158,8 +201,11 @@ export default function SettingsPage() {
         organizationId: activeOrgId,
       });
       await loadData();
+      setSuccessMsg("Cloud connection removed.");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to delete connection.");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -174,6 +220,11 @@ export default function SettingsPage() {
         </div>
 
         {error && <ErrorBanner message={error} onRetry={() => void loadData()} />}
+        {successMsg && (
+          <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+            {successMsg}
+          </div>
+        )}
 
         {loading ? (
           <LoadingState label="Loading settings..." />
@@ -200,9 +251,10 @@ export default function SettingsPage() {
                 {hasPermission("org:manage") && (
                   <button
                     type="submit"
-                    className="rounded-md bg-sky-500 px-4 py-2 text-xs font-medium text-slate-950 hover:bg-sky-400"
+                    disabled={saving}
+                    className="rounded-md bg-sky-500 px-4 py-2 text-xs font-medium text-slate-950 hover:bg-sky-400 disabled:opacity-60"
                   >
-                    Save Changes
+                    {saving ? "Saving..." : "Save Changes"}
                   </button>
                 )}
               </form>
@@ -359,7 +411,29 @@ export default function SettingsPage() {
                         <tr key={m.user_id}>
                           <td className="py-2.5 pr-4 text-slate-100">{m.full_name}</td>
                           <td className="py-2.5 pr-4 text-slate-300">{m.email}</td>
-                          <td className="py-2.5 pr-4 uppercase text-sky-300">{m.role_name}</td>
+                          <td className="py-2.5 pr-4">
+                            {hasPermission("members:manage") && !isDemo && m.user_id !== user?.id ? (
+                              <select
+                                aria-label={`Role for ${m.email}`}
+                                value={m.role_name}
+                                disabled={saving}
+                                onChange={(e) =>
+                                  void handleRoleChange(
+                                    m.user_id,
+                                    e.target.value as "owner" | "admin" | "analyst" | "viewer"
+                                  )
+                                }
+                                className="rounded border border-white/[0.1] bg-[#0B0F14] px-2 py-1 text-xs uppercase text-sky-300 disabled:opacity-60"
+                              >
+                                <option value="owner">OWNER</option>
+                                <option value="admin">ADMIN</option>
+                                <option value="analyst">ANALYST</option>
+                                <option value="viewer">VIEWER</option>
+                              </select>
+                            ) : (
+                              <span className="uppercase text-sky-300">{m.role_name}</span>
+                            )}
+                          </td>
                           <td className="py-2.5 text-emerald-300">{m.status}</td>
                         </tr>
                       ))}

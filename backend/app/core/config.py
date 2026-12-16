@@ -97,8 +97,8 @@ class Settings(BaseSettings):
     max_gzip_expansion_ratio: float = 25.0
     ingestion_timeout_seconds: int = 180
 
-    # Asynchronous Job Dispatch (arq locally/containers vs vercel_queue on Vercel serverless)
-    job_runner_mode: Literal["arq", "vercel_queue"] = "arq"
+    # Asynchronous Job Dispatch (arq locally, db_durable on Hobby serverless, vercel_queue on Pro)
+    job_runner_mode: Literal["arq", "vercel_queue", "db_durable"] = "arq"
     vercel_queue_topic: str = "billing-imports"
     vercel_queue_max_attempts: int = 3
     vercel_queue_retry_after_seconds: int = 30
@@ -121,7 +121,7 @@ class Settings(BaseSettings):
         """Disable periodic idle Redis PINGs in serverless queue mode unless overridden."""
         if self.redis_health_check_interval is not None:
             return self.redis_health_check_interval
-        return 0 if self.job_runner_mode == "vercel_queue" else 30
+        return 0 if self.job_runner_mode in {"vercel_queue", "db_durable"} else 30
 
     # CORS & Trusted Proxy
     cors_origins: list[str] = ["http://localhost:3000"]

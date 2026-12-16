@@ -55,6 +55,7 @@ export default function ExplorerPage() {
   const [parquetStats, setParquetStats] = useState<ParquetAnalyticsResponse | null>(null);
   const [selectedRecord, setSelectedRecord] = useState<CanonicalRecordOut | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadExplorer = useCallback(async () => {
@@ -78,7 +79,7 @@ export default function ExplorerPage() {
       recParams.set("limit", "50");
       recParams.set("offset", String(recordsOffset));
 
-      const [bdRes, recRes, pqRes] = await Promise.all([
+      const [bdRes, recRes] = await Promise.all([
         apiRequest<CostBreakdownResponse>(`/api/v1/analytics/breakdown?${bdParams.toString()}`, {
           accessToken,
           organizationId: activeOrgId,
@@ -87,16 +88,9 @@ export default function ExplorerPage() {
           accessToken,
           organizationId: activeOrgId,
         }),
-        apiRequest<ParquetAnalyticsResponse>(
-          `/api/v1/analytics/parquet-summary${
-            providerFilter ? `?provider_key=${encodeURIComponent(providerFilter)}` : ""
-          }`,
-          { accessToken, organizationId: activeOrgId }
-        ),
       ]);
       setBreakdown(bdRes);
       setRecords(recRes);
-      setParquetStats(pqRes);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to query Cloud Explorer analytics.");
     } finally {
@@ -115,31 +109,62 @@ export default function ExplorerPage() {
     startDate,
   ]);
 
+  // Keep DuckDB/Blob Parquet scan independent of table pagination and sub-filters
+  useEffect(() => {
+    if (!accessToken || !activeOrgId) return;
+    let cancelled = false;
+    void apiRequest<ParquetAnalyticsResponse>(
+      `/api/v1/analytics/parquet-summary${
+        providerFilter ? `?provider_key=${encodeURIComponent(providerFilter)}` : ""
+      }`,
+      { accessToken, organizationId: activeOrgId }
+    )
+      .then((pqRes) => {
+        if (!cancelled) setParquetStats(pqRes);
+      })
+      .catch(() => {
+        if (!cancelled) setParquetStats(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, activeOrgId, providerFilter]);
+
   useEffect(() => {
     void loadExplorer();
   }, [loadExplorer]);
 
   const handleExportCsv = async () => {
     if (!accessToken || !activeOrgId) return;
-    const qs = new URLSearchParams();
-    if (providerFilter) qs.set("provider_key", providerFilter);
-    if (startDate) qs.set("start_date", startDate);
-    if (endDate) qs.set("end_date", endDate);
-    const qStr = qs.toString() ? `?${qs.toString()}` : "";
-    const resp = await fetch(`/api/bff/v1/analytics/export.csv${qStr}`, {
-      credentials: "same-origin",
-      headers: {
-        "X-Organization-Id": activeOrgId,
-      },
-    });
-    if (!resp.ok) return;
-    const blob = await resp.blob();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "cloudpulse-canonical-costs.csv";
-    link.click();
-    URL.revokeObjectURL(url);
+    setExporting(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams();
+      if (providerFilter) qs.set("provider_key", providerFilter);
+      if (startDate) qs.set("start_date", startDate);
+      if (endDate) qs.set("end_date", endDate);
+      const qStr = qs.toString() ? `?${qs.toString()}` : "";
+      const resp = await fetch(`/api/bff/v1/analytics/export.csv${qStr}`, {
+        credentials: "same-origin",
+        headers: {
+          "X-Organization-Id": activeOrgId,
+        },
+      });
+      if (!resp.ok) {
+        throw new Error(`CSV export failed with status ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "cloudpulse-canonical-costs.csv";
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to export canonical CSV.");
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -155,10 +180,11 @@ export default function ExplorerPage() {
           </div>
           <button
             type="button"
+            disabled={exporting}
             onClick={() => void handleExportCsv()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#161E2E] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#1E293B]"
+            className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#161E2E] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#1E293B] disabled:opacity-50"
           >
-            <Download className="h-3.5 w-3.5" /> Export Sanitized CSV
+            <Download className="h-3.5 w-3.5" /> {exporting ? "Exporting..." : "Export Sanitized CSV"}
           </button>
         </div>
 

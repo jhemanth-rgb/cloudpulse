@@ -58,6 +58,7 @@ export default function OnboardingPage() {
   const [newOrgName, setNewOrgName] = useState("");
   const [newScaleTier, setNewScaleTier] = useState<"startup" | "growth" | "enterprise">("startup");
   const [newCurrency, setNewCurrency] = useState("USD");
+  const [loadingWorkspace, setLoadingWorkspace] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -66,6 +67,7 @@ export default function OnboardingPage() {
 
   const loadWorkspaceStatus = useCallback(async () => {
     if (!accessToken || !activeOrgId) return;
+    setLoadingWorkspace(true);
     try {
       const [orgData, freshData, sumData] = await Promise.all([
         apiRequest<OrganizationOut>("/api/v1/organizations/current", {
@@ -89,6 +91,8 @@ export default function OnboardingPage() {
       setSummary(sumData);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to inspect onboarding state.");
+    } finally {
+      setLoadingWorkspace(false);
     }
   }, [accessToken, activeOrgId]);
 
@@ -234,11 +238,15 @@ export default function OnboardingPage() {
               </div>
               <button
                 type="button"
-                disabled={saving}
+                disabled={saving || (canManageOrg && (loadingWorkspace || !activeOrg))}
                 onClick={() => void handleSaveOrgDetails(2)}
-                className="inline-flex items-center gap-2 rounded-md bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                className="inline-flex items-center gap-2 rounded-md bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {saving ? "Saving..." : "Save & Continue to Size"}
+                {saving
+                  ? "Saving..."
+                  : canManageOrg && loadingWorkspace
+                    ? "Loading workspace..."
+                    : "Save & Continue to Size"}
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
             </section>
