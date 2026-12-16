@@ -63,6 +63,20 @@
       "schedule": "0 2 * * *"
     }
   ],
+  "subscribers": {
+    "billing-imports": {
+      "root": "backend",
+      "runtime": "python",
+      "entrypoint": "app.worker.vercel_subscriber",
+      "topics": [
+        {
+          "topic": "billing-imports",
+          "maxDeliveries": 3,
+          "maxConcurrency": 2
+        }
+      ]
+    }
+  },
   "headers": [
     {
       "source": "/(.*)",
